@@ -81,6 +81,20 @@ MAX_BACKLOG_LIMIT = 10000
 DEFAULT_BACKLOG_AGE_DAYS = 3
 MIN_BACKLOG_AGE_DAYS = 1
 MAX_BACKLOG_AGE_DAYS = 30
+# Expected, self-recovering limits (Google/Discord rate limits, an open
+# circuit, or an exhausted run budget). A run that only hits these is
+# degraded, not failed: the circuit already protects the next run, and
+# repeated degradation still escalates through the stall streak alert.
+TRANSIENT_ERROR_CODES = frozenset(
+    {
+        "http_429",
+        "http_403",
+        "circuit_open",
+        "webhook_rate_limited",
+        "discord_rate_limited",
+        "time_budget_exhausted",
+    }
+)
 
 
 def parse_backlog_limit(value: str = "500") -> int:
@@ -463,15 +477,26 @@ def run_profiles(
     _emit_backlog_annotations(backlog_events, emitted)
     _notify_backlog_expiry(backlog_events, env, admin_notifier)
     backlog_expired = sum(int(event["expired"]) for event in backlog_events)
-    status = "failed" if any(result.status == "failed" for result in results) else "success"
-    error_code = None
-    if (
-        status == "success"
-        and results
-        and all(result.status == "skipped" for result in results)
-    ):
+    failed_results = [result for result in results if result.status == "failed"]
+    hard_failures = [
+        result
+        for result in failed_results
+        if result.error_code not in TRANSIENT_ERROR_CODES
+    ]
+    all_skipped = bool(results) and all(
+        result.status == "skipped" for result in results
+    )
+    if hard_failures:
         status = "failed"
-        error_code = "all_profiles_skipped"
+        error_code = None
+    elif failed_results or all_skipped:
+        status = "degraded"
+        error_code = (
+            "transient_rate_limited" if failed_results else "all_profiles_deferred"
+        )
+    else:
+        status = "success"
+        error_code = None
     review_payload = export_unmapped_publishers(
         state_path, database_map, registry
     )
@@ -694,17 +719,29 @@ def _emit_profile_annotations(
     emitted = 0
     failed = [result for result in results if result.status == "failed"]
     if len(failed) > ANNOTATION_LIMIT - 1:
+        all_transient = all(
+            result.error_code in TRANSIENT_ERROR_CODES for result in failed
+        )
         emitted = _emit_annotation(
-            "error",
-            "Google News profiles failed",
+            "warning" if all_transient else "error",
+            (
+                "Google News delivery deferred"
+                if all_transient
+                else "Google News profiles failed"
+            ),
             _failure_summary(failed),
             emitted,
         )
     else:
         for result in failed:
+            transient = result.error_code in TRANSIENT_ERROR_CODES
             emitted = _emit_annotation(
-                "error",
-                "Google News profile failed",
+                "warning" if transient else "error",
+                (
+                    "Google News delivery deferred"
+                    if transient
+                    else "Google News profile failed"
+                ),
                 "profile={} code={} pending={}".format(
                     result.profile_id,
                     result.error_code or "unknown_failure",
@@ -817,11 +854,11 @@ def _report_run_totals(
         duration_ms=_run_duration_ms(summary),
     )
     stalled = (
-        summary.status == "success"
+        summary.status in {"success", "degraded"}
         and not manual_test
         and not validate_only
-        and totals["processed"] == 0
         and totals["pending"] > 0
+        and (summary.status == "degraded" or totals["processed"] == 0)
     )
     streak = _update_stall_streak(state_path, stalled)
     if not stalled:
