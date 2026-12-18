@@ -542,6 +542,8 @@ class GoogleNewsDispatcherTests(unittest.TestCase):
         self.assertTrue(
             all(item.error_code == "circuit_open" for item in summary.profiles[1:])
         )
+        self.assertEqual("degraded", summary.status)
+        self.assertEqual("transient_rate_limited", summary.error_code)
 
     def test_dispatch_summary_contains_no_urls_or_environment_values(self):
         calls = []
@@ -592,13 +594,13 @@ class GoogleNewsDispatcherTests(unittest.TestCase):
                 "failed",
                 0,
                 3,
-                "http_429",
+                "profile_run_failed",
             )
             return SimpleNamespace(returncode=1)
 
         output = io.StringIO()
         with contextlib.redirect_stdout(output):
-            self.dispatcher.run_profiles(
+            summary = self.dispatcher.run_profiles(
                 [profile],
                 self.env,
                 self.state_dir,
@@ -608,9 +610,10 @@ class GoogleNewsDispatcherTests(unittest.TestCase):
             )
 
         rendered = output.getvalue()
+        self.assertEqual("failed", summary.status)
         self.assertIn("::error title=Google News profile failed::", rendered)
         self.assertIn("profile={}".format(profile.profile_id), rendered)
-        self.assertIn("code=http_429", rendered)
+        self.assertIn("code=profile_run_failed", rendered)
         self.assertIn("pending=3", rendered)
         self.assertNotIn("discord.com", rendered)
         self.assertNotIn("token1", rendered)
@@ -778,7 +781,7 @@ class GoogleNewsDispatcherTests(unittest.TestCase):
         self.assertEqual(1, summary.retention["items"])
         self.assertEqual(1, summary.to_dict()["retention"]["items"])
 
-    def test_all_skipped_run_fails_with_error_code(self):
+    def test_all_skipped_run_is_degraded_with_error_code(self):
         profiles = self.profiles[:2]
         state_path = Path(self.state_dir)
         state_path.mkdir(parents=True, exist_ok=True)
@@ -810,8 +813,35 @@ class GoogleNewsDispatcherTests(unittest.TestCase):
 
         runner.assert_not_called()
         self.assertEqual(["skipped", "skipped"], [item.status for item in summary.profiles])
+        self.assertEqual("degraded", summary.status)
+        self.assertEqual("all_profiles_deferred", summary.error_code)
+
+    def test_transient_and_hard_failure_together_still_fail(self):
+        profiles = self.profiles[:2]
+        codes = iter(["http_429", "missing_result"])
+
+        def runner(command, env, check):
+            self.result_module.write_profile_result(
+                env["GOOGLE_NEWS_RESULT_PATH"],
+                env["GOOGLE_NEWS_PROFILE_ID"],
+                "failed",
+                0,
+                1,
+                next(codes),
+            )
+            return SimpleNamespace(returncode=1)
+
+        summary = self.dispatcher.run_profiles(
+            profiles,
+            self.env,
+            self.state_dir,
+            manual_test=False,
+            subprocess_runner=runner,
+            sleep=lambda _: None,
+        )
+
         self.assertEqual("failed", summary.status)
-        self.assertEqual("all_profiles_skipped", summary.error_code)
+        self.assertIsNone(summary.error_code)
 
     def test_summary_records_github_run_id(self):
         with mock.patch.dict(os.environ, {"GITHUB_RUN_ID": "43669743020"}):
@@ -856,13 +886,18 @@ class GoogleNewsDispatcherTests(unittest.TestCase):
         annotations = [
             line for line in rendered.splitlines() if line.startswith("::")
         ]
-        error_lines = [line for line in annotations if line.startswith("::error")]
-        self.assertEqual(1, len(error_lines))
-        self.assertIn("count={}".format(len(profiles)), error_lines[0])
+        warning_lines = [
+            line
+            for line in annotations
+            if line.startswith("::warning") and "count=" in line
+        ]
+        self.assertEqual(1, len(warning_lines))
+        self.assertIn("count={}".format(len(profiles)), warning_lines[0])
         for profile in profiles:
-            self.assertIn(profile.profile_id, error_lines[0])
+            self.assertIn(profile.profile_id, warning_lines[0])
         self.assertLessEqual(len(annotations), 10)
-        self.assertEqual("failed", summary.status)
+        self.assertEqual("degraded", summary.status)
+        self.assertEqual("transient_rate_limited", summary.error_code)
 
     def test_run_budget_skips_remaining_profiles(self):
         profiles = self.profiles[:2]
@@ -886,8 +921,8 @@ class GoogleNewsDispatcherTests(unittest.TestCase):
             ["time_budget_exhausted", "time_budget_exhausted"],
             [item.error_code for item in summary.profiles],
         )
-        self.assertEqual("failed", summary.status)
-        self.assertEqual("all_profiles_skipped", summary.error_code)
+        self.assertEqual("degraded", summary.status)
+        self.assertEqual("all_profiles_deferred", summary.error_code)
         self.assertIn("code=time_budget_exhausted", output.getvalue())
 
     def make_pending_item(self, delivery, profile, guid, created_at):
@@ -1196,6 +1231,36 @@ class DeliveryDiagnosticsTests(unittest.TestCase):
         self.assertTrue(any(record["event"] == "run_summary" for record in records))
         self.assertTrue(any(record["event"] == "delivery_stalled" for record in records))
         self.assertFalse(any("webhooks" in json.dumps(record) for record in records))
+
+    def test_degraded_run_counts_toward_stall_alert(self):
+        result = self.result(status="failed", processed=2, pending=3)
+        summary = self.dispatcher.DispatchSummary(
+            status="degraded",
+            manual_test=False,
+            validate_only=False,
+            error_code="transient_rate_limited",
+            started_at="2026-11-16T00:00:00+00:00",
+            finished_at="2026-11-16T00:00:02+00:00",
+            profiles=(result,),
+            run_id="12345",
+        )
+        alerts = []
+        env = {"DISCORD_WEBHOOK_ADMIN": "https://discord.com/api/webhooks/1/token"}
+
+        with mock.patch("builtins.print"):
+            self.dispatcher._report_run_totals(
+                summary,
+                [result],
+                env,
+                self.state,
+                False,
+                False,
+                lambda webhook, content: alerts.append(content) or True,
+            )
+
+        self.assertEqual(1, len(alerts))
+        self.assertIn("pending=3", alerts[0])
+        self.assertIn("streak=1", alerts[0])
 
     def test_manual_test_and_validate_runs_never_alert(self):
         result = self.result()
